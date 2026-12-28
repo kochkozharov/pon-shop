@@ -1,0 +1,169 @@
+x-postgres: &postgres
+  image: postgres:16-alpine
+  environment: &pg-env
+    POSTGRES_USER: postgres
+    POSTGRES_DB: shop
+    POSTGRES_PASSWORD: local-demo
+  healthcheck:
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "shop"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+x-db: &db
+  DB_USER: postgres
+  DB_NAME: shop
+  DB_PORT: 5432
+  DB_PASS: local-demo
+
+x-order: &order
+  build: services/order_service
+  environment:
+    <<: *db
+    DB_HOST: order-db
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    KAFKA_ORDER_TOPIC: order_service_logs
+
+x-product: &product
+  build: services/product_service
+  environment:
+    <<: *pg-env
+    POSTGRES_HOST: product-db
+
+x-health: &health
+  interval: 5s
+  timeout: 4s
+  retries: 15
+
+services:
+  user-db:
+    <<: *postgres
+    volumes: [user-data:/var/lib/postgresql/data]
+  product-db:
+    <<: *postgres
+    volumes: [product-data:/var/lib/postgresql/data]
+  order-db:
+    <<: *postgres
+    volumes: [order-data:/var/lib/postgresql/data]
+  review-db:
+    <<: *postgres
+    volumes: [review-data:/var/lib/postgresql/data]
+
+  kafka-volume:
+    image: apache/kafka:3.9.1
+    user: "0:0"
+    entrypoint: ["chown", "1000:1000", "/data"]
+    volumes: [kafka-data:/data]
+
+  kafka:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka-volume: {condition: service_completed_successfully}
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+    volumes: [kafka-data:/tmp/kraft-combined-logs]
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for service in user product order review; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+            --topic "$${service}_service_logs" --partitions 1 --replication-factor 1
+        done
+
+  user:
+    build: services/user_service
+    depends_on:
+      user-db: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+    environment: &user-env
+      <<: *db
+      DB_HOST: user-db
+      KAFKA_BROKER_URL: kafka:9092
+      KAFKA_LOG_TOPIC: user_service_logs
+    ports: ["127.0.0.1:${USER_PORT:-8001}:8001"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/docs')"]
+
+  user-consumer:
+    build: services/user_service
+    environment: *user-env
+    depends_on:
+      user: {condition: service_healthy}
+    entrypoint: ["python", "-m", "app.review_consumer"]
+
+  review:
+    build: services/review_service
+    depends_on:
+      review-db: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+    environment:
+      <<: *db
+      DB_HOST: review-db
+      DB_PASSWORD: local-demo
+      DB_SSL_MODE: disable
+      KAFKA_BROKER: kafka:9092
+      USER_SERVICE_TOPIC: user_service_logs
+    ports: ["127.0.0.1:${REVIEW_PORT:-8002}:8080"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/reviews"]
+
+  product:
+    <<: *product
+    depends_on:
+      product-db: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+    command: sh -ec "python manage.py migrate && python manage.py runserver 0.0.0.0:8003 --noreload"
+    ports: ["127.0.0.1:${PRODUCT_PORT:-8003}:8003"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/products/')"]
+
+  product-consumer:
+    <<: *product
+    depends_on:
+      product: {condition: service_healthy}
+    command: python products/kafka/consumer.py
+
+  order:
+    <<: *order
+    depends_on:
+      order-db: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports: ["127.0.0.1:${ORDER_PORT:-8000}:8000"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/orders/')"]
+
+  order-consumer:
+    <<: *order
+    depends_on:
+      order: {condition: service_healthy}
+    command: python -m app.kafka.consumer
+
+volumes:
+  user-data:
+  product-data:
+  order-data:
+  review-data:
+  kafka-data:

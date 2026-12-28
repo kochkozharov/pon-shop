@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 
 # База данных уже должна быть готова благодаря healthcheck в docker-compose
 echo "Running migrations..."
